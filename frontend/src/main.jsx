@@ -3,6 +3,7 @@ import React, {
 } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
+import { AIProvider, AIPopup, AIPage, TopbarAIButton } from "./ai/AIAssistant";
 
 /* ============================================================
    API LAYER
@@ -85,27 +86,33 @@ function useToast() { return useContext(ToastCtx); }
    HASH ROUTER — simple, no library
    ============================================================ */
 function useRoute() {
-  const getHash = () => {
-    const h = window.location.hash.replace("#", "") || "/";
-    return h.startsWith("/") ? h : `/${h}`;
+  const parseHash = () => {
+    const raw = window.location.hash.replace("#", "") || "/";
+    const normalized = raw.startsWith("/") ? raw : `/${raw}`;
+    const [pathPart, queryPart = ""] = normalized.split("?");
+    return {
+      route: pathPart || "/",
+      query: new URLSearchParams(queryPart),
+      fullHash: normalized,
+    };
   };
-  const [route, setRoute] = useState(getHash);
+  const [state, setState] = useState(parseHash);
   useEffect(() => {
-    const handler = () => setRoute(getHash());
+    const handler = () => setState(parseHash());
     window.addEventListener("hashchange", handler);
     return () => window.removeEventListener("hashchange", handler);
   }, []);
   const navigate = useCallback((path) => {
     window.location.hash = path;
   }, []);
-  return { route, navigate };
+  return { route: state.route, query: state.query, fullHash: state.fullHash, navigate };
 }
 
 /* ============================================================
    ROOT APP
    ============================================================ */
 function App() {
-  const { route, navigate } = useRoute();
+  const { route, query, fullHash, navigate } = useRoute();
   const [user, setUser]     = useState(null);
   const [booting, setBooting] = useState(true);
 
@@ -162,7 +169,9 @@ function App() {
   /* ---- AUTHENTICATED AREA ---- */
   return (
     <AuthCtx.Provider value={{ user, setUser }}>
-      <AppShell route={route} navigate={navigate} onLogout={handleLogout} />
+      <AIProvider user={user} apiFetch={apiFetch} navigate={navigate}>
+        <AppShell route={route} query={query} fullHash={fullHash} navigate={navigate} onLogout={handleLogout} />
+      </AIProvider>
     </AuthCtx.Provider>
   );
 }
@@ -514,16 +523,18 @@ function LoginPage({ onLogin }) {
 /* ============================================================
    APP SHELL — authenticated multi-page layout
    ============================================================ */
-function AppShell({ route, navigate, onLogout }) {
+function AppShell({ route, query, fullHash, navigate, onLogout }) {
   const { user }        = useContext(AuthCtx);
   const { theme, toggle } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
-  const role = user?.role || "Admin";
+  const isAdmin = Boolean(user?.is_superuser);
+  const role = user?.role || (isAdmin ? "Admin" : "Member");
 
   /* nav items filtered by role */
   const allNavItems = [
     { path: "/dashboard",   icon: "📊", label: "Dashboard",        roles: null },
+    { path: "/ai",          icon: "✨", label: "AI Assistant",     roles: ["Fleet Manager"] },
     { section: "Operations" },
     { path: "/fleet",       icon: "🚛", label: "Fleet",            roles: ["Fleet Manager"] },
     { path: "/drivers",     icon: "👤", label: "Drivers",          roles: ["Safety Officer", "Fleet Manager"] },
@@ -534,16 +545,17 @@ function AppShell({ route, navigate, onLogout }) {
     { path: "/reports",     icon: "📈", label: "Reports",          roles: ["Financial Analyst", "Fleet Manager"] },
   ];
 
-  /* null roles = visible to all; superuser (no role) sees everything */
+  /* null roles = visible to all; superuser (isAdmin) sees everything */
   const navItems = allNavItems.filter(item => {
     if (item.section) return true;
     if (item.roles === null) return true;           // all roles
-    if (!user?.role) return true;                   // superuser / no group
+    if (isAdmin) return true;                       // superuser / Admin
     return item.roles.includes(role);
   });
 
   const pageTitles = {
     "/dashboard":   "Dashboard",
+    "/ai":          "AI Operations Assistant",
     "/fleet":       "Fleet Registry",
     "/drivers":     "Driver Management",
     "/trips":       "Trip Dispatch",
@@ -561,9 +573,10 @@ function AppShell({ route, navigate, onLogout }) {
   /* which page to render */
   function renderPage() {
     switch (route) {
-      case "/fleet":       return <FleetPage />;
-      case "/drivers":     return <DriversPage />;
-      case "/trips":       return <TripsPage />;
+      case "/ai":          return <AIPage theme={theme} />;
+      case "/fleet":       return <FleetPage query={query} />;
+      case "/drivers":     return <DriversPage query={query} />;
+      case "/trips":       return <TripsPage query={query} />;
       case "/maintenance": return <MaintenancePage />;
       case "/finance":     return <FinancePage />;
       case "/reports":     return <ReportsPage />;
@@ -647,6 +660,8 @@ function AppShell({ route, navigate, onLogout }) {
             <span className="topbar-title">{pageTitles[route] || "Dashboard"}</span>
           </div>
           <div className="topbar-right">
+            {/* Top-right AI symbol (only shown to Admin & Fleet Manager) */}
+            <TopbarAIButton />
             {/* Profile avatar link */}
             <button
               className="btn btn-ghost btn-icon"
@@ -661,11 +676,14 @@ function AppShell({ route, navigate, onLogout }) {
           </div>
         </header>
 
-        {/* Page — key=route forces full remount on navigation, fixing the black-screen bug */}
-        <div className="page" key={route}>
+        {/* Page — key=fullHash forces full remount on navigation/filter change */}
+        <div className="page" key={fullHash}>
           {renderPage()}
         </div>
       </div>
+
+      {/* Floating AI Assistant Popup (only shown to Admin & Fleet Manager) */}
+      <AIPopup theme={theme} />
     </div>
   );
 }
@@ -774,7 +792,7 @@ function SummaryCard({ title, items }) {
 /* ============================================================
    FLEET PAGE
    ============================================================ */
-function FleetPage() {
+function FleetPage({ query }) {
   const { user } = useContext(AuthCtx);
   const toast    = useToast();
   const [vehicles, setVehicles] = useState([]);
@@ -784,14 +802,17 @@ function FleetPage() {
   const blank = { registration_number: "", name: "", vehicle_type: "cargo_van", max_load_capacity_kg: "", acquisition_cost: "", region: "" };
   const [form, setForm] = useState(blank);
 
-  const canWrite = !user?.role || user?.role === "Fleet Manager";
+  const statusFilter = query?.get("status") || "";
+  const highlightId = Number(query?.get("highlight") || 0);
+  const canWrite = Boolean(user?.is_superuser) || user?.role === "Fleet Manager";
 
   const load = useCallback(() => {
     setLoading(true);
-    apiFetch("/vehicles/")
+    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+    apiFetch(`/vehicles/${qs}`)
       .then(d => { setVehicles(list(d)); setLoading(false); })
       .catch(e => { toast(e.message, "error"); setLoading(false); });
-  }, []);
+  }, [statusFilter]);
 
   useEffect(load, [load]);
 
@@ -843,7 +864,7 @@ function FleetPage() {
                 {vehicles.length === 0
                   ? <tr><td colSpan={8}><EmptyState icon="🚛" text="No vehicles yet. Add your first vehicle!" /></td></tr>
                   : vehicles.map(v => (
-                    <tr key={v.id}>
+                    <tr key={v.id} className={highlightId === v.id ? "ai-row-highlight" : ""}>
                       <td><strong>{v.registration_number}</strong></td>
                       <td>{v.name}</td>
                       <td style={{ textTransform: "capitalize" }}>{v.vehicle_type?.replace(/_/g, " ")}</td>
@@ -902,7 +923,7 @@ function FleetPage() {
 /* ============================================================
    DRIVERS PAGE
    ============================================================ */
-function DriversPage() {
+function DriversPage({ query }) {
   const { user } = useContext(AuthCtx);
   const toast    = useToast();
   const [drivers, setDrivers] = useState([]);
@@ -912,14 +933,17 @@ function DriversPage() {
   const blank = { full_name: "", license_number: "", license_category: "B", license_expiry_date: "", contact_number: "" };
   const [form, setForm] = useState(blank);
 
-  const canWrite = !user?.role || user?.role === "Safety Officer";
+  const statusFilter = query?.get("status") || "";
+  const highlightId = Number(query?.get("highlight") || 0);
+  const canWrite = Boolean(user?.is_superuser) || user?.role === "Safety Officer";
 
   const load = useCallback(() => {
     setLoading(true);
-    apiFetch("/drivers/")
+    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+    apiFetch(`/drivers/${qs}`)
       .then(d => { setDrivers(list(d)); setLoading(false); })
       .catch(e => { toast(e.message, "error"); setLoading(false); });
-  }, []);
+  }, [statusFilter]);
 
   useEffect(load, [load]);
 
@@ -972,7 +996,7 @@ function DriversPage() {
                 {drivers.length === 0
                   ? <tr><td colSpan={7}><EmptyState icon="👤" text="No drivers registered yet." /></td></tr>
                   : drivers.map(d => (
-                    <tr key={d.id}>
+                    <tr key={d.id} className={highlightId === d.id ? "ai-row-highlight" : ""}>
                       <td><strong>{d.full_name}</strong></td>
                       <td>{d.license_number}</td>
                       <td>{d.license_category}</td>
@@ -1033,7 +1057,7 @@ function DriversPage() {
 /* ============================================================
    TRIPS PAGE
    ============================================================ */
-function TripsPage() {
+function TripsPage({ query }) {
   const { user }  = useContext(AuthCtx);
   const toast     = useToast();
   const [trips, setTrips]           = useState([]);
@@ -1047,13 +1071,16 @@ function TripsPage() {
   const [form, setForm] = useState(blankTrip);
   const [cForm, setCForm] = useState({ final_odometer_km: "", fuel_consumed_liters: "", fuel_cost: "" });
 
-  const canDispatch = !user?.role || user?.role === "Fleet Manager";
+  const statusFilter = query?.get("status") || "";
+  const highlightId = Number(query?.get("highlight") || 0);
+  const canDispatch = Boolean(user?.is_superuser) || user?.role === "Fleet Manager";
 
   const load = useCallback(async () => {
     setLoading(true);
+    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
     try {
       const [t, v, d] = await Promise.all([
-        apiFetch("/trips/"),
+        apiFetch(`/trips/${qs}`),
         apiFetch("/vehicles/?status=available"),
         apiFetch("/drivers/?status=available"),
       ]);
@@ -1062,7 +1089,7 @@ function TripsPage() {
       setDrivers(list(d).filter(x => x.is_dispatch_eligible));
     } catch (e) { toast(e.message, "error"); }
     finally { setLoading(false); }
-  }, []);
+  }, [statusFilter]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -1122,7 +1149,7 @@ function TripsPage() {
                 {trips.length === 0
                   ? <tr><td colSpan={7}><EmptyState icon="🗺️" text="No trips yet. Create your first trip!" /></td></tr>
                   : trips.map(t => (
-                    <tr key={t.id}>
+                    <tr key={t.id} className={highlightId === t.id ? "ai-row-highlight" : ""}>
                       <td><code style={{ fontSize: 12 }}>{t.trip_id}</code></td>
                       <td>{t.vehicle_label}</td>
                       <td>{t.driver_name}</td>
@@ -1226,7 +1253,7 @@ function MaintenancePage() {
   const blank = { vehicle: "", service_date: today, description: "", total_cost: "0" };
   const [form, setForm] = useState(blank);
 
-  const canWrite = !user?.role || user?.role === "Fleet Manager";
+  const canWrite = Boolean(user?.is_superuser) || user?.role === "Fleet Manager";
 
   const load = useCallback(async () => {
     setLoading(true);

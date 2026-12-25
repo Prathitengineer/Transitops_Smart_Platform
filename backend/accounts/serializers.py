@@ -15,9 +15,9 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = [
             "id", "email", "first_name", "last_name",
-            "full_name", "phone_number", "is_active", "role", "group",
+            "full_name", "phone_number", "is_active", "is_superuser", "role", "group",
         ]
-        read_only_fields = ["email", "is_active"]
+        read_only_fields = ["email", "is_active", "is_superuser"]
 
     def create(self, validated_data):
         group_name = validated_data.pop("group", None)

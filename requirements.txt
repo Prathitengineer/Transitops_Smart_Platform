@@ -5,3 +5,4 @@ django-cors-headers==4.9.0
 django-filter==25.2
 python-dotenv==1.2.2
 psycopg2-binary==2.9.12
+requests==2.34.2

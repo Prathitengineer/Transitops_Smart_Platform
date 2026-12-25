@@ -28,5 +28,6 @@ urlpatterns = [
     path("api/auth/me/", MeView.as_view(), name="me"),
     path("api/dashboard/", DashboardAPIView.as_view(), name="dashboard"),
     path("api/reports/vehicles/", VehicleReportAPIView.as_view(), name="vehicle-report"),
+    path("api/ai/", include("ai_assistant.urls")),
     path("api/", include(router.urls)),
 ]

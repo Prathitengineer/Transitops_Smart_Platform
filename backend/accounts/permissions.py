@@ -41,3 +41,12 @@ class IsManagerOrAnalyst(BasePermission):
     def has_permission(self, request, view):
         role = user_role(request.user)
         return request.user.is_superuser or role in {FLEET_MANAGER, FINANCIAL_ANALYST}
+
+
+class IsAdminOrFleetManager(BasePermission):
+    """Allow access exclusively to Superusers (Admin) and Fleet Managers."""
+
+    def has_permission(self, request, view):
+        if not request.user or not request.user.is_authenticated:
+            return False
+        return bool(request.user.is_superuser or user_role(request.user) == FLEET_MANAGER)
